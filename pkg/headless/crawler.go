@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	DEFALUT_TABS = 10
-	BLANKPAGE    = "about:blank"
-	REDIRECT     = "{REDIRECT}"
-	NO_REDIRECT  = "{NO_REDIRECT}"
+	DEFALUT_TABS               = 10
+	DEFAULT_SCREENSHOT_TIMEOUT = 10 * time.Second
+	BLANKPAGE                  = "about:blank"
+	REDIRECT                   = "{REDIRECT}"
+	NO_REDIRECT                = "{NO_REDIRECT}"
 )
 
 var (
@@ -287,22 +288,19 @@ func (c *Crawler) accessRouterWithChan(ctx context.Context, item types.VueRouter
 
 		if isBrokenAccess(item) {
 			//gologger.Debug().Msgf("Start screenshot for url: %s\n", item.URL)
-			c.lock.Lock()
 			screenshotFolder := ctx.Value("screenshotLocation").(string)
-			screenshotLocation := filepath.Join(screenshotFolder, fmt.Sprintf("%d.png", COUNTER))
-			defer func() {
-				if e := recover(); e != nil {
-					c.lock.Unlock()
-					gologger.Error().
-						Msgf("error occur when screenshot.URL:%s, Error:%s\n", item.URL, e)
-				}
-			}()
-			// use timeout to control MustScreenshot action
-			p.MustScreenshot(screenshotLocation)
-			//gologger.Debug().Msgf("Screenshot over for url: %s\n", item.URL)
-			atomic.AddUint32(&COUNTER, 1)
-			rstChannel <- types.NewVuePathRst(item.ParentURL.URL, item.IndexURL, screenshotLocation)
-			c.lock.Unlock()
+			screenshotLocation, err := c.takeScreenshot(DEFAULT_SCREENSHOT_TIMEOUT, screenshotFolder, func(sctx context.Context, loc string) error {
+				return rod.Try(func() {
+					p.Context(sctx).MustScreenshot(loc)
+				})
+			})
+			if err != nil {
+				gologger.Error().
+					Msgf("error occur when screenshot.URL:%s, Error:%s\n", item.URL, err)
+			} else {
+				//gologger.Debug().Msgf("Screenshot over for url: %s\n", item.URL)
+				rstChannel <- types.NewVuePathRst(item.ParentURL.URL, item.IndexURL, screenshotLocation)
+			}
 		}
 		tabDoneSign <- struct{}{}
 	}()
@@ -313,6 +311,39 @@ func (c *Crawler) accessRouterWithChan(ctx context.Context, item types.VueRouter
 	case <-time.After(20 * time.Second):
 		gologger.Error().Msgf("connection to %s error: %s\n", item.URL, "timeout")
 		p.Close()
+	}
+}
+
+// takeScreenshot executes screenshot capture under c.lock with a strict timeout
+// so a stalled capture cannot hold the lock indefinitely and starve other tabs.
+func (c *Crawler) takeScreenshot(timeout time.Duration, screenshotFolder string, fn func(ctx context.Context, loc string) error) (string, error) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	screenshotLocation := filepath.Join(screenshotFolder, fmt.Sprintf("%d.png", atomic.LoadUint32(&COUNTER)))
+
+	sctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("screenshot panic: %v", r)
+			}
+		}()
+		done <- fn(sctx, screenshotLocation)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return "", err
+		}
+		atomic.AddUint32(&COUNTER, 1)
+		return screenshotLocation, nil
+	case <-sctx.Done():
+		return "", sctx.Err()
 	}
 }
 
